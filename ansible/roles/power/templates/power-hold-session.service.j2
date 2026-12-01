@@ -1,8 +1,11 @@
 # {{ ansible_managed }}
 # GNOME blanks and locks the screen from its own idle timer, which ignores
 # logind locks, so a GNOME session takes GNOME's own inhibitor as well. Started
-# by graphical-session.target, which only systemd-managed sessions (GNOME, KDE)
-# reach; elsewhere it never runs. Without gnome-session-inhibit it is skipped.
+# by graphical-session.target, but only does anything in GNOME: elsewhere
+# (Hyprland, KDE) gnome-session-inhibit has no session to talk to and exits 1,
+# which made Restart= loop every few seconds. ExecCondition skips the unit
+# cleanly outside GNOME (XDG_CURRENT_DESKTOP is colon-separated, e.g.
+# ubuntu:GNOME). Without gnome-session-inhibit it is skipped too.
 [Unit]
 Description=Keep the desktop session from going idle
 PartOf=graphical-session.target
@@ -10,6 +13,7 @@ After=graphical-session.target
 ConditionPathExists=/usr/bin/gnome-session-inhibit
 
 [Service]
+ExecCondition=/bin/sh -c 'case ":$XDG_CURRENT_DESKTOP:" in *:GNOME:*) exit 0 ;; *) exit 1 ;; esac'
 ExecStart=/usr/bin/gnome-session-inhibit --app-id power-hold --reason "{{ power_hold_reason }}" --inhibit idle:suspend --inhibit-only
 Restart=on-failure
 RestartSec=5
