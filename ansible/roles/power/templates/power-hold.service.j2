@@ -1,7 +1,7 @@
 # {{ ansible_managed }}
 # Holds a logind block lock for as long as the machine is up, so it never
-# suspends or idles. Runs as root so it holds from boot, before anyone logs in,
-# and so it may take the lid-switch lock (a user outside a session may not).
+# suspends or idles on its own. Closing the lid still suspends it (see
+# power-lid.conf). Runs as root so it holds from boot, before anyone logs in.
 [Unit]
 Description=Keep this machine awake
 After=systemd-logind.service

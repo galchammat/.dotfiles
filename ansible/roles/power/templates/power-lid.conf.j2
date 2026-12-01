@@ -1,0 +1,8 @@
+# {{ ansible_managed }}
+# Closing the lid suspends, even while power-hold.service holds its sleep lock:
+# LidSwitchIgnoreInhibited=yes makes the lid ignore high-level (sleep/idle)
+# locks. Only a handle-lid-switch lock could stop it, and none is taken.
+[Login]
+HandleLidSwitch={{ power_lid_action }}
+HandleLidSwitchExternalPower={{ power_lid_action_external_power }}
+LidSwitchIgnoreInhibited=yes
