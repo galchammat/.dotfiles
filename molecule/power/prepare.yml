@@ -28,6 +28,22 @@
           #!/bin/sh
           echo '{"Self":{"HostName":"workstation","DNSName":"csb.example.ts.net."}}'
 
+    # A logind.conf that ignores the lid and lets locks hold it, so verify
+    # proves the role's drop-in overrides it rather than passing on defaults.
+    - name: Make logind ignore the lid, as an old local config might
+      ansible.builtin.copy:
+        dest: /etc/systemd/logind.conf
+        mode: '0644'
+        content: |
+          [Login]
+          HandleLidSwitch=ignore
+          HandleLidSwitchExternalPower=ignore
+          LidSwitchIgnoreInhibited=no
+
+    - name: Reload logind so the bad config is live
+      ansible.builtin.command: systemctl reload systemd-logind.service
+      changed_when: true
+
     - name: Create the unprivileged workstation user
       ansible.builtin.user:
         name: tester

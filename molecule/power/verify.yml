@@ -25,11 +25,47 @@
       register: blocked
       changed_when: false
 
-    - name: Sleep, idle and the lid switch are all blocked
+    - name: Sleep and idle are blocked
       ansible.builtin.assert:
         that: blocked.stdout is search(item)
         fail_msg: "logind does not block {{ item }}: {{ blocked.stdout }}"
-      loop: [sleep, idle, handle-lid-switch]
+      loop: [sleep, idle]
+
+    # Closing the lid must still suspend the machine.
+    - name: The lid switch is not blocked
+      ansible.builtin.assert:
+        that: blocked.stdout is not search('handle-lid-switch')
+        fail_msg: "logind blocks the lid switch, so closing the lid does nothing: {{ blocked.stdout }}"
+
+    # prepare.yml set both to ignore; the role's drop-in must win, live.
+    - name: Read the lid actions logind is using
+      ansible.builtin.command: >-
+        busctl get-property org.freedesktop.login1 /org/freedesktop/login1
+        org.freedesktop.login1.Manager
+        HandleLidSwitch HandleLidSwitchExternalPower
+      register: lid
+      changed_when: false
+
+    - name: A closed lid suspends, on battery or on power
+      ansible.builtin.assert:
+        that: lid.stdout_lines == ['s "suspend"', 's "suspend"']
+        fail_msg: "logind's lid actions are {{ lid.stdout_lines }}."
+
+    # prepare.yml set it to no; last setting in the merged config wins.
+    - name: Read whether the lid ignores the sleep lock
+      ansible.builtin.shell: |
+        set -o pipefail
+        systemd-analyze cat-config systemd/logind.conf \
+          | sed -n 's/^[[:space:]]*LidSwitchIgnoreInhibited=//p' | tail -n 1
+      args:
+        executable: /bin/bash
+      register: lid_ignores
+      changed_when: false
+
+    - name: The lid ignores the sleep lock, so it suspends while the lock is held
+      ansible.builtin.assert:
+        that: lid_ignores.stdout | trim == 'yes'
+        fail_msg: "LidSwitchIgnoreInhibited is {{ lid_ignores.stdout }}, so the sleep lock holds the lid open."
 
     # Restart=always must bring the lock back if its holder dies.
     - name: Kill the process holding the lock

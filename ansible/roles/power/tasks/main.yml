@@ -2,16 +2,20 @@
 # Keeps the machines in `power_hold_hosts` awake. Two locks, because no single one
 # covers every desktop:
 #
-#   * a root service holds a logind block lock on sleep, idle and the lid
-#     switch (templates/power-hold.service.j2). That stops suspend under any
+#   * a root service holds a logind block lock on sleep and idle
+#     (templates/power-hold.service.j2). That stops suspend under any
 #     desktop and at the login screen, and stops hypridle, which reads logind's
 #     BlockInhibited. It holds from boot, logged in or not.
 #   * a user service takes GNOME's own inhibitor in GNOME sessions
 #     (templates/power-hold-session.service.j2), since GNOME's screen blanking
 #     ignores logind.
 #
-# The run ends by reading the lock back from logind and failing if it is not
-# held, so a dotfiles run on the machine is its own check.
+# Closing the lid still suspends: the lid switch is not locked, and a logind
+# drop-in (templates/power-lid.conf.j2) makes the lid suspend and ignore the
+# sleep lock.
+#
+# The run ends by reading the lock and the lid settings back from logind and
+# failing if either is wrong, so a dotfiles run on the machine is its own check.
 
 - name: "Power | Read this machine's Tailscale name"
   ansible.builtin.command: tailscale status --json
@@ -52,6 +56,39 @@
           {{ ansible_facts['hostname'] }} is in power_hold_hosts but is not run
           by systemd ({{ ansible_facts['service_mgr'] }}), so nothing can hold
           the lock.
+
+    # --- closing the lid suspends ---------------------------------------------
+    - name: "Power | Create the logind drop-in directory"
+      ansible.builtin.file:
+        path: /etc/systemd/logind.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      become: true
+
+    - name: "Power | Make a closed lid suspend"
+      ansible.builtin.template:
+        src: power-lid.conf.j2
+        dest: /etc/systemd/logind.conf.d/50-power-lid.conf
+        owner: root
+        group: root
+        mode: "0644"
+      become: true
+      register: power_lid_conf
+
+    # logind re-reads its config on reload (systemd 256+), without ending any
+    # session. Older logind cannot reload; the read-back below then fails and
+    # says to reboot. Never restarted here: that can end graphical sessions.
+    - name: "Power | Reload logind"
+      ansible.builtin.command: systemctl reload systemd-logind.service
+      become: true
+      register: power_logind_reload
+      changed_when: power_logind_reload.rc == 0
+      failed_when: false
+      when:
+        - power_lid_conf.changed
+        - not ansible_check_mode
 
     # --- the system-wide logind lock -----------------------------------------
     - name: "Power | Install the system service"
@@ -133,6 +170,53 @@
         (power_hold_what.split(':') | reject('in', power_blocked.stdout) | list | length) == 0
       when: not ansible_check_mode
 
+    # What the running logind uses; one line per property: s "suspend"
+    - name: "Power | Read the lid actions logind is using"
+      ansible.builtin.command: >-
+        busctl get-property org.freedesktop.login1 /org/freedesktop/login1
+        org.freedesktop.login1.Manager
+        HandleLidSwitch HandleLidSwitchExternalPower
+      register: power_lid
+      changed_when: false
+      check_mode: false
+      when: not ansible_check_mode
+
+    # LidSwitchIgnoreInhibited is not on D-Bus, so it is read from the merged
+    # config: the last setting wins, and unset means logind's default, yes.
+    - name: "Power | Read whether the lid ignores the sleep lock"
+      ansible.builtin.shell: |
+        set -o pipefail
+        systemd-analyze cat-config systemd/logind.conf \
+          | sed -n 's/^[[:space:]]*LidSwitchIgnoreInhibited=//p' | tail -n 1
+      args:
+        executable: /bin/bash
+      register: power_lid_ignores
+      changed_when: false
+      check_mode: false
+
+    - name: "Power | Closing the lid must suspend"
+      ansible.builtin.assert:
+        that:
+          - power_lid.stdout_lines[0] == 's "' ~ power_lid_action ~ '"'
+          - power_lid.stdout_lines[1] == 's "' ~ power_lid_action_external_power ~ '"'
+          - power_lid_ignores.stdout | trim in ['', 'yes']
+        fail_msg: >-
+          logind uses {{ power_lid.stdout_lines | join(', ') }} for the lid
+          (LidSwitchIgnoreInhibited={{ power_lid_ignores.stdout | trim or 'default' }}),
+          not /etc/systemd/logind.conf.d/50-power-lid.conf. If it could not
+          reload ({{ power_logind_reload.stderr | default('') }}), reboot to apply it.
+      when: not ansible_check_mode
+
+    - name: "Power | List anything blocking the lid"
+      ansible.builtin.shell: |
+        set -o pipefail
+        systemd-inhibit --list --no-pager --no-legend | grep handle-lid-switch || true
+      args:
+        executable: /bin/bash
+      register: power_lid_blockers
+      changed_when: false
+      check_mode: false
+
     - name: "Power | Describe the sessions on this machine"
       ansible.builtin.shell: |
         set -o pipefail
@@ -151,5 +235,7 @@
         msg:
           - "Kept awake: {{ power_names | join(', ') }}"
           - "logind blocks: {{ power_blocked.stdout | default('(check mode)') }}"
+          - "Lid closed: {{ power_lid.stdout_lines | default(['(check mode)']) | join(' / ') }} (battery / external power), LidSwitchIgnoreInhibited={{ power_lid_ignores.stdout | trim or 'yes (default)' }}"
+          - "Lid held open by: {{ power_lid_blockers.stdout_lines | default([]) or 'nothing' }}"
           - "GNOME session lock: {{ 'started' if power_graphical.stdout | default('') == 'active' else 'no systemd graphical session now; starts with the next GNOME login' }}"
           - "Sessions (name class type desktop state): {{ power_sessions.stdout_lines | default([]) }}"

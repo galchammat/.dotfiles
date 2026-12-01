@@ -4,9 +4,17 @@
 power_hold_hosts:
   - csb
 
-# What the system-wide logind lock blocks:
-#   sleep              suspend/hibernate, whoever asks (GNOME, GDM, logind)
-#   idle               logind's idle action, and hypridle (it honours this lock)
-#   handle-lid-switch  closing the lid does not suspend
-power_hold_what: "sleep:idle:handle-lid-switch"
-power_hold_reason: "Keep this machine awake"
+# What the system-wide logind lock blocks while the lid is open:
+#   sleep  suspend/hibernate from idle timers, menus and `systemctl suspend`
+#   idle   logind's idle action, and hypridle (it honours this lock)
+# The lid switch is deliberately NOT blocked: closing the lid suspends the
+# machine. That works despite the sleep lock because logind ignores high-level
+# locks for the lid switch (LidSwitchIgnoreInhibited=yes, pinned below).
+power_hold_what: "sleep:idle"
+power_hold_reason: "Keep this machine awake while the lid is open"
+
+# logind's lid settings, pinned in /etc/systemd/logind.conf.d/ so a closed lid
+# suspends whatever the distro or an old logind.conf says. Docked (an external
+# monitor or dock attached) keeps logind's default, which ignores the lid.
+power_lid_action: suspend
+power_lid_action_external_power: suspend
