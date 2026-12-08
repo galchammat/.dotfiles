@@ -206,3 +206,19 @@
       ansible.builtin.assert:
         that: not power_unit.stat.exists
         fail_msg: "power-hold.service was installed on a machine not in power_hold_hosts."
+
+    # --- opencode's remote link starts at boot ---------------------------------
+    - name: Stat the remote-agents unit and its enabling link
+      ansible.builtin.stat:
+        path: "{{ home }}/.config/systemd/user/{{ item }}"
+      register: remote_agents_unit
+      loop:
+        - remote-agents.service
+        - default.target.wants/remote-agents.service
+
+    - name: Assert remote-agents.service is installed and enabled
+      ansible.builtin.assert:
+        that:
+          - remote_agents_unit.results[0].stat.exists
+          - remote_agents_unit.results[1].stat.islnk | default(false)
+        fail_msg: "remote-agents.service is missing or not linked into default.target.wants."

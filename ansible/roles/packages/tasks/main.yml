@@ -207,3 +207,126 @@
   when:
     - opencode_check.rc != 0
     - not ansible_check_mode
+
+# START OPENCODE'S REMOTE LINK AT BOOT
+# ~/.local/bin/remote-agents starts the opencode background service, which holds
+# the OpenTunnel remote link. A user unit runs it whenever the user manager
+# starts, and lingering starts that manager at boot instead of at the first
+# login. Enabled by its symlink rather than `systemctl --user enable`, which
+# needs a running user manager that an SSH or CI run may not have.
+- name: "Packages | Create the user unit directories"
+  ansible.builtin.file:
+    path: "{{ ansible_facts['user_dir'] }}/.config/systemd/user/default.target.wants"
+    state: directory
+    mode: "0755"
+
+- name: "Packages | Install the remote-agents user unit"
+  ansible.builtin.copy:
+    dest: "{{ ansible_facts['user_dir'] }}/.config/systemd/user/remote-agents.service"
+    mode: "0644"
+    content: |
+      # Ansible managed (packages role)
+      # Starts the opencode background service and its OpenTunnel remote link.
+      [Unit]
+      Description=Start the remote-agent link (opencode service)
+
+      [Service]
+      Type=oneshot
+      ExecStart=%h/.local/bin/remote-agents
+      # The opencode service outlives the script. Staying active keeps it running
+      # in this unit instead of being stopped with a finished oneshot.
+      RemainAfterExit=yes
+      # The script waits up to ~3 min for the network.
+      TimeoutStartSec=300
+
+      [Install]
+      WantedBy=default.target
+
+- name: "Packages | Enable the remote-agents user unit"
+  ansible.builtin.file:
+    src: "{{ ansible_facts['user_dir'] }}/.config/systemd/user/remote-agents.service"
+    dest: "{{ ansible_facts['user_dir'] }}/.config/systemd/user/default.target.wants/remote-agents.service"
+    state: link
+  # A dry run writes no unit to link to.
+  when: not ansible_check_mode
+
+- name: "Packages | Check whether the user manager starts at boot"
+  ansible.builtin.stat:
+    path: "/var/lib/systemd/linger/{{ ansible_facts['user_id'] }}"
+  register: linger_stat
+
+# logind lets a user turn on their own lingering from an active session without
+# a password; from anywhere else it is reported, not forced.
+- name: "Packages | Start the user manager at boot (linger)"
+  ansible.builtin.command: "loginctl enable-linger --no-ask-password {{ ansible_facts['user_id'] }}"
+  register: linger_enable
+  changed_when: linger_enable.rc == 0
+  failed_when: false
+  when:
+    - not linger_stat.stat.exists
+    - not ansible_check_mode
+
+- name: "Packages | Report that lingering is off"
+  ansible.builtin.debug:
+    msg: >-
+      Could not turn on lingering ({{ linger_enable.stderr | default('') | trim }}), so
+      remote-agents.service starts at the first login, not at boot. Turn it on with:
+      sudo loginctl enable-linger {{ ansible_facts['user_id'] }}
+  when:
+    - linger_enable.rc | default(0) != 0
+
+# On WSL nothing boots the distro when Windows starts, so a script in the Windows
+# Startup folder does, and runs remote-agents (the user unit covers WSL restarts
+# that happen without a Windows logon). It is always written as wsl-agents.vbs, so
+# it replaces a hand-made copy of that name instead of adding a second one.
+- name: "Packages | WSL | Find the Windows Startup folder"
+  ansible.builtin.shell: |
+    set -o pipefail
+    cd /mnt/c && wslpath -u "$(cmd.exe /c 'echo %APPDATA%' | tr -d '\r')"
+  args:
+    executable: /bin/bash
+  register: wsl_appdata
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: is_wsl | default(false)
+
+- name: "Packages | WSL | Boot WSL and the remote link at Windows logon"
+  when:
+    - is_wsl | default(false)
+    - wsl_appdata.rc | default(1) == 0
+    - wsl_appdata.stdout | default('') | length > 0
+  vars:
+    wsl_startup_dir: "{{ wsl_appdata.stdout | trim }}/Microsoft/Windows/Start Menu/Programs/Startup"
+    wsl_distro: "{{ lookup('env', 'WSL_DISTRO_NAME') }}"
+  block:
+    - name: "Packages | WSL | Write wsl-agents.vbs"
+      ansible.builtin.copy:
+        dest: "{{ wsl_startup_dir }}/wsl-agents.vbs"
+        # Windows scripts are CRLF. Single-quoted so the escapes reach Jinja as
+        # escapes: a raw CR in the template is normalized away.
+        content: '{{ wsl_agents_vbs | regex_replace("\n", "\r\n") }}'
+      vars:
+        wsl_agents_vbs: |
+          ' Ansible managed (dotfiles packages role): edit it there, not here.
+          ' wsl-agents.vbs runs at Windows logon (this folder is Startup). It boots
+          ' WSL without a window and runs ~/.local/bin/remote-agents, which starts
+          ' the opencode background service and its OpenTunnel remote link.
+          ' Logs: {{ ansible_facts['user_dir'] }}/.local/state/remote-agents/
+
+          Set shell = CreateObject("WScript.Shell")
+          shell.Run "wsl.exe {{ ('-d ' ~ wsl_distro ~ ' ') if wsl_distro else '' }}-u {{ ansible_facts['user_id'] }} --exec /bin/bash {{ ansible_facts['user_dir'] }}/.local/bin/remote-agents", 0, False
+
+    # Anything else in Startup that runs remote-agents would start it twice.
+    - name: "Packages | WSL | Look for another Startup entry that runs remote-agents"
+      ansible.builtin.command:
+        argv: [grep, -rlI, --exclude=wsl-agents.vbs, remote-agents, "{{ wsl_startup_dir }}"]
+      register: wsl_other_startup
+      changed_when: false
+      failed_when: wsl_other_startup.rc > 1
+      check_mode: false
+
+    - name: "Packages | WSL | Report a second Startup entry"
+      ansible.builtin.debug:
+        msg: "Also runs remote-agents at logon, so remove it: {{ wsl_other_startup.stdout_lines }}"
+      when: wsl_other_startup.stdout_lines | length > 0

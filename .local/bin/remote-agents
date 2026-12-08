@@ -6,10 +6,11 @@
 #   (remote must be pre-accepted; the tunnel subdomain is stable across
 #   restarts, so paired browsers reconnect without a new pair link)
 #
-# Trigger it with whatever the OS gives you: a systemd user unit, cron
-# @reboot, a desktop-session autostart entry — or on WSL, a Windows Startup
-# .vbs running:
-#   wsl.exe --exec /bin/bash <home>/.local/bin/remote-agents
+# The packages role installs what runs it (ansible/roles/packages/tasks/main.yml):
+#   - the remote-agents.service user unit, on every boot (the user manager
+#     lingers, so it starts at boot, not at the first login)
+#   - on WSL, wsl-agents.vbs in the Windows Startup folder, which boots WSL at
+#     Windows logon and runs this script
 #
 # Logs live in: ~/.local/state/remote-agents/
 
@@ -18,9 +19,16 @@ mkdir -p "$state"
 
 log() { printf '%s %s\n' "$(date -Is)" "$*" >>"$state/remote-agents.log"; }
 
-# PATH for nvm-installed opencode
-export PATH="$HOME/.local/bin:$PATH"
-[ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
+# The PATH a shell gets: ~/.zshenv builds it (.config/zsh/*.zsh, including the
+# nvm default node), so opencode is found however this machine installed it
+# (npm under nvm, ~/.opencode/bin, ...), and a new install location is added in
+# one place. Without zsh, fall back to ~/.local/bin and nvm.
+if zpath="$(zsh -c 'print -r -- "$PATH"' 2>/dev/null)" && [ -n "$zpath" ]; then
+  export PATH="$zpath"
+else
+  export PATH="$HOME/.local/bin:$PATH"
+  [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
+fi
 
 # The link needs the network; Wi-Fi can lag behind boot. Wait up to ~3 min.
 for _ in $(seq 1 90); do
